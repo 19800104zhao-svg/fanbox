@@ -13,6 +13,12 @@ const fs = require('fs');
 // 复用现有后端：require 即 listen 127.0.0.1:PORT，不自动开浏览器
 process.env.FANBOX_NO_OPEN = '1';
 const PORT = Number(process.env.FANBOX_PORT) || 4567;
+const SAFE_MODE = process.env.FANBOX_SAFE_MODE !== '0';
+const SAFE_ROOT = path.resolve(process.env.FANBOX_SAFE_ROOT || path.join(os.homedir(), 'FanBoxSafeWorkspace'));
+function withinSafeRoot(p) {
+  const real = path.resolve(String(p || ''));
+  return real === SAFE_ROOT || real.startsWith(SAFE_ROOT + path.sep);
+}
 require('../server.js');
 
 // node-pty 是原生模块，需 electron-rebuild 编译过；未就绪时终端能力降级但 app 仍可用
@@ -80,14 +86,16 @@ app.whenReady().then(() => {
   app.setName('FanBox');
   buildMenu();
   createWindow();
-  startShotWatch();
+  if (!SAFE_MODE) startShotWatch();
   // 启动 6 秒后查一次新版本（不挡启动）；长开会话每 2 小时再查；
   // 窗口重新聚焦也顺手查（30 分钟节流）——否则发版当天老 app 要等满周期才知道有新版
-  setTimeout(checkUpdate, 6000);
-  setInterval(checkUpdate, 2 * 3600 * 1000);
-  app.on('browser-window-focus', () => {
-    if (Date.now() - lastAutoCheck > 30 * 60 * 1000) checkUpdate();
-  });
+  if (!SAFE_MODE) {
+    setTimeout(checkUpdate, 6000);
+    setInterval(checkUpdate, 2 * 3600 * 1000);
+    app.on('browser-window-focus', () => {
+      if (Date.now() - lastAutoCheck > 30 * 60 * 1000) checkUpdate();
+    });
+  }
 });
 
 // ---------- 截图直通车：监听系统截屏落盘，新截图推给渲染层浮出直通卡 ----------
@@ -156,6 +164,15 @@ let updRetry = 0;
 let lastAutoCheck = 0;
 async function checkUpdate(opts) {
   const manual = !!(opts && opts.manual);
+  if (SAFE_MODE) {
+    if (manual) {
+      dialog.showMessageBoxSync(win && !win.isDestroyed() ? win : undefined, {
+        type: 'info', buttons: [M('好', 'OK')], message: M('Kenichi 安全版已关闭更新检查', 'Update checks are disabled in Kenichi Safe mode'),
+        detail: M('这个版本不会自动连接 GitHub。需要更新时，请手动同步你的 fork。', 'This build will not contact GitHub automatically. Update by syncing your fork manually.'),
+      });
+    }
+    return;
+  }
   if (!manual) lastAutoCheck = Date.now();
   let info = null;
   try { info = await fetchLatestRelease(); } catch { info = null; }
@@ -268,7 +285,9 @@ app.on('window-all-closed', () => {
 ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows }) => {
   if (!pty) return { ok: false, error: 'node-pty 未编译，跑：npm run rebuild' };
   const shellPath = process.env.SHELL || (process.platform === 'win32' ? 'powershell.exe' : '/bin/zsh');
-  const startCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+  try { fs.mkdirSync(SAFE_ROOT, { recursive: true }); } catch { /* */ }
+  const wantedCwd = cwd && fs.existsSync(cwd) ? cwd : (SAFE_MODE ? SAFE_ROOT : os.homedir());
+  const startCwd = SAFE_MODE && !withinSafeRoot(wantedCwd) ? SAFE_ROOT : wantedCwd;
   // GUI 启动的 app 不继承 shell 的 locale，zsh 会把中文路径按字节转义成 \M-^@ 乱码 → 兜底 UTF-8
   const env = { ...process.env, TERM: 'xterm-256color', FANBOX: '1' };
   if (!/UTF-8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || '')) env.LANG = 'zh_CN.UTF-8';
@@ -292,10 +311,12 @@ ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows }) => {
 });
 // ---------- 剪贴板：复制图片本体 / 复制文件（访达可粘贴）----------
 ipcMain.handle('clip:image', (e, { path: p }) => {
+  if (SAFE_MODE && !withinSafeRoot(p)) return { ok: false, error: '路径不在 FanBox 安全工作区内' };
   try { const img = nativeImage.createFromPath(p); if (img.isEmpty()) return { ok: false, error: '不是可读图片' }; clipboard.writeImage(img); return { ok: true }; }
   catch (err) { return { ok: false, error: err.message }; }
 });
 ipcMain.handle('clip:file', (e, { path: p }) => new Promise((resolve) => {
+  if (SAFE_MODE && !withinSafeRoot(p)) return resolve({ ok: false, error: '路径不在 FanBox 安全工作区内' });
   const { execFile } = require('child_process');
   // argv 传路径，避免拼进 AppleScript 字面量被注入
   execFile('osascript', ['-e', 'on run argv', '-e', 'set the clipboard to (POSIX file (item 1 of argv))', '-e', 'end run', p], (err) => resolve({ ok: !err, error: err && err.message }));
@@ -323,6 +344,7 @@ function uniqueDest(dest) {
 // 拖进文件区：把没路径的拖入内容（截图浮窗等）写进目标目录
 ipcMain.handle('drop:save-into', (e, { dir, name, buf }) => {
   try {
+    if (SAFE_MODE && !withinSafeRoot(dir)) return { ok: false, error: '目标目录不在 FanBox 安全工作区内' };
     if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return { ok: false, error: '目标目录无效' };
     const safe = String(name || '拖入文件').replace(/[/\\:]/g, '_');
     const dest = uniqueDest(path.join(dir, safe));
@@ -333,6 +355,7 @@ ipcMain.handle('drop:save-into', (e, { dir, name, buf }) => {
 // 拖进文件区：把已有路径的文件（Finder 文件）复制进目标目录
 ipcMain.handle('drop:copy-into', (e, { srcPath, dir }) => {
   try {
+    if (SAFE_MODE && (!withinSafeRoot(srcPath) || !withinSafeRoot(dir))) return { ok: false, error: '路径不在 FanBox 安全工作区内' };
     if (!srcPath || !fs.existsSync(srcPath)) return { ok: false, error: '源文件不存在' };
     if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return { ok: false, error: '目标目录无效' };
     const dest = uniqueDest(path.join(dir, path.basename(srcPath)));
@@ -407,13 +430,14 @@ function startWatch(dir) {
   } catch { /* 无权限等，跳过该目录 */ }
 }
 ipcMain.handle('fs:watch-set', (e, { dirs }) => {
-  const want = new Set((dirs || []).filter(Boolean));
+  const want = new Set((dirs || []).filter((dir) => dir && (!SAFE_MODE || withinSafeRoot(dir))));
   for (const [dir, w] of watchers) { if (!want.has(dir)) { try { w.close(); } catch { /* */ } watchers.delete(dir); } }
   for (const dir of want) startWatch(dir);
   return { ok: true, count: watchers.size };
 });
 // 兼容旧单目录接口：等价于「只监听这一个目录」
 ipcMain.handle('fs:watch', (e, { dir }) => {
+  if (SAFE_MODE && !withinSafeRoot(dir)) return { ok: false, error: '路径不在 FanBox 安全工作区内' };
   for (const [d, w] of watchers) { if (d !== dir) { try { w.close(); } catch { /* */ } watchers.delete(d); } }
   startWatch(dir);
   return { ok: true };

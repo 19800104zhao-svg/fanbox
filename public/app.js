@@ -2,8 +2,10 @@
 'use strict';
 
 const $ = (s) => document.querySelector(s);
-const api = (p) => fetch(p).then((r) => r.json());
-const apiPost = (p, body) => fetch(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
+const FANBOX_TOKEN = document.querySelector('meta[name="fanbox-token"]')?.content || '';
+const tokenHeaders = () => (FANBOX_TOKEN ? { 'X-FanBox-Token': FANBOX_TOKEN } : {});
+const api = (p) => fetch(p, { headers: tokenHeaders() }).then((r) => r.json());
+const apiPost = (p, body) => fetch(p, { method: 'POST', headers: { ...tokenHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
 
 // ---------- SVG 图标系统（替代 emoji，统一矢量审美） ----------
 const SVG = {
@@ -2779,6 +2781,7 @@ const usagePanel = {
   render(d) {
     const box = $('#usage-body');
     if (!d || !d.ok) { box.innerHTML = '<div class="usage-sub">读取失败</div>'; return; }
+    if (d.safeMode) { box.innerHTML = '<div class="usage-sub">Kenichi 安全版已关闭在线用量读取，不会读取 Claude 凭据或请求 Anthropic 用量接口。</div>'; return; }
     let h = '';
     if (d.codex) {
       const c = d.codex;

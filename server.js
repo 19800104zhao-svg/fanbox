@@ -23,6 +23,12 @@ const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 const THUMB_DIR = path.join(CONFIG_DIR, 'thumbs');
 const PUBLIC = path.join(__dirname, 'public');
 const PLATFORM = process.platform;
+const SAFE_MODE = process.env.FANBOX_SAFE_MODE !== '0';
+const SAFE_ROOT = path.resolve(process.env.FANBOX_SAFE_ROOT || path.join(HOME, 'FanBoxSafeWorkspace'));
+const API_TOKEN = process.env.FANBOX_API_TOKEN || crypto.randomBytes(24).toString('hex');
+if (SAFE_MODE) {
+  try { fs.mkdirSync(SAFE_ROOT, { recursive: true }); } catch { /* route handlers will surface the failure */ }
+}
 
 // 搜索 / 遍历时跳过的重目录，避免 vibe coding 项目里 node_modules 拖垮速度
 const IGNORE_DIRS = new Set([
@@ -88,14 +94,20 @@ function kindOf(name, isDir) {
   return 'other';
 }
 
-// 把任意请求路径规整成绝对真实路径；非绝对路径回退到 HOME。本机个人工具，不做越权拦截，
-// 但拒绝空字节这种明显异常输入。
+function withinSafeRoot(p) {
+  const real = path.resolve(p);
+  return real === SAFE_ROOT || real.startsWith(SAFE_ROOT + path.sep);
+}
+
+// 把任意请求路径规整成绝对真实路径；安全版默认把所有文件能力限制在 SAFE_ROOT。
 function resolvePath(p) {
-  if (!p || typeof p !== 'string') return HOME;
+  if (!p || typeof p !== 'string') return SAFE_MODE ? SAFE_ROOT : HOME;
   if (p.includes('\0')) throw new Error('非法路径');
   let abs = p.startsWith('~') ? path.join(HOME, p.slice(1)) : p;
   if (!path.isAbsolute(abs)) abs = path.join(HOME, abs);
-  return path.normalize(abs);
+  abs = path.resolve(path.normalize(abs));
+  if (SAFE_MODE && !withinSafeRoot(abs)) throw new Error('路径不在 FanBox 安全工作区内');
+  return abs;
 }
 
 async function readConfig() {
@@ -537,6 +549,9 @@ async function organizeHistory() {
 
 // 备料并返回终端启动命令：brief 写盘（偏好 + 历史 + 工作约定），前端用 term.runInDir 拉起交互式 agent
 async function organizeLaunch(b) {
+  if (SAFE_MODE) {
+    return { ok: false, error: 'Kenichi 安全版已禁用 AI 整理自动拉起 agent；请在终端里手动运行需要的命令。' };
+  }
   const dir = resolvePath(b.path);
   const cfg = await readConfig();
   let engine = cfg.organizeEngine === 'codex' ? 'codex' : 'claude';
@@ -611,6 +626,9 @@ async function releaseInspect(p) {
 }
 
 async function releasePrepare(b) {
+  if (SAFE_MODE) {
+    return { ok: false, error: 'Kenichi 安全版已禁用发版向导命令生成；请在终端中手动执行 git/build/release。' };
+  }
   const dir = resolvePath(b.path);
   const version = String(b.version || '').trim();
   if (!/^\d+\.\d+\.\d+/.test(version)) return { ok: false, error: '版本号格式不对（要 x.y.z）' };
@@ -1079,6 +1097,10 @@ function shellQuote(s) {
 }
 
 function defaultRoots() {
+  if (SAFE_MODE) {
+    try { fs.mkdirSync(SAFE_ROOT, { recursive: true }); } catch { /* 启动时再报错 */ }
+    return [{ name: '安全工作区', path: SAFE_ROOT }];
+  }
   const candidates = [
     ['主目录', HOME],
     ['桌面', path.join(HOME, 'Desktop')],
@@ -1102,7 +1124,11 @@ async function serveStatic(req, res, urlPath) {
   // 边界要带分隔符，否则 /path/to/public-evil 也会 startsWith('/path/to/public') 通过
   if (filePath !== PUBLIC && !filePath.startsWith(PUBLIC + path.sep)) { res.writeHead(403); res.end('forbidden'); return; }
   try {
-    const data = await fsp.readFile(filePath);
+    let data = await fsp.readFile(filePath);
+    if (SAFE_MODE && path.basename(filePath) === 'index.html') {
+      const meta = `<meta name="fanbox-token" content="${API_TOKEN}" />\n  <meta name="fanbox-safe-root" content="${String(SAFE_ROOT).replace(/&/g, '&amp;').replace(/"/g, '&quot;')}" />`;
+      data = Buffer.from(data.toString('utf8').replace('</head>', `  ${meta}\n</head>`), 'utf8');
+    }
     res.writeHead(200, { 'Content-Type': MIME[ext(filePath)] || 'application/octet-stream' });
     res.end(data);
   } catch {
@@ -1259,7 +1285,12 @@ async function serveHtmlPreview(req, res, filePath) {
       injectHead(measureScript);
     }
     const buf = Buffer.from(html, 'utf8');
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': buf.length });
+    const headers = { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': buf.length };
+    if (SAFE_MODE) {
+      headers['Content-Security-Policy'] = "default-src 'self' data: blob:; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline' data:; script-src 'self' 'unsafe-inline'; frame-src 'self'; form-action 'none'; base-uri 'none'";
+      headers['Referrer-Policy'] = 'no-referrer';
+    }
+    res.writeHead(200, headers);
     res.end(buf);
   } catch (err) {
     // 读取/编码异常时回退到原始流，保证至少能打开
@@ -1837,6 +1868,9 @@ async function skillTrash(dir) {
 }
 
 async function agentUsage() {
+  if (SAFE_MODE) {
+    return { ok: true, safeMode: true, claude: null, codex: null };
+  }
   if (usageResultCache.data && Date.now() - usageResultCache.at < 30000) return usageResultCache.data;
   const [claude, codex, claudeLimits] = await Promise.all([
     claudeUsage().catch(() => null),
@@ -1866,12 +1900,23 @@ function hostAllowed(req) {
 function originAllowed(req) {
   const o = req.headers.origin;
   if (!o) return true;
-  try { return ALLOWED_HOSTS.has(new URL(o).hostname); } catch { return false; }
+  try {
+    const u = new URL(o);
+    const host = u.hostname;
+    const hostOk = ALLOWED_HOSTS.has(host) || ALLOWED_HOSTS.has(`[${host}]`);
+    const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    return hostOk && port === PORT;
+  } catch { return false; }
+}
+function tokenAllowed(req) {
+  if (!SAFE_MODE || req.method !== 'POST') return true;
+  return req.headers['x-fanbox-token'] === API_TOKEN;
 }
 
 const server = http.createServer(async (req, res) => {
   if (!hostAllowed(req)) { res.writeHead(403); res.end('forbidden host'); return; }
   if (req.method === 'POST' && !originAllowed(req)) { res.writeHead(403); res.end('forbidden origin'); return; }
+  if (!tokenAllowed(req)) { res.writeHead(403); res.end('forbidden token'); return; }
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const p = url.pathname;
   const qp = url.searchParams;
